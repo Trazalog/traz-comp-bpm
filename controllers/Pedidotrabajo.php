@@ -32,7 +32,16 @@ class Pedidotrabajo extends CI_Controller
 
         parse_str($components['query'], $results);
     
-        $proccessname = $results['proccessname']; 
+        $proccessname = isset($results['proccessname']) ? $results['proccessname'] : '';
+
+        // El menú "Pedidos Trabajo" es uno solo para todas las empresas y apunta a un proceso fijo
+        // (hoy YUDI-NEUMATICOS). Si la empresa no tiene ese proceso configurado en pro.procesos, se usa
+        // el proceso estándar de pedidos (decisión PM 2026-11-13). Las empresas que sí lo tienen
+        // (Yudica, SEIN, ...) siguen igual.
+        if ($proccessname == '' || !$this->procesoDeLaEmpresa($proccessname)) {
+            log_message('DEBUG', "#TRAZA | #BPM | Pedidotrabajo | index() >> la empresa " . empresa() . " no tiene el proceso '$proccessname': usa " . PRO_STD);
+            $proccessname = PRO_STD;
+        }
 
         $this->session->set_userdata('proccessname', $proccessname);
 
@@ -40,6 +49,17 @@ class Pedidotrabajo extends CI_Controller
       $this->load->view('listar_pedidos_trabajo', $data);
     }
 
+
+    /**
+     * Indica si la empresa de la sesión tiene configurado el proceso (pro.procesos, no eliminado).
+     * @param string $proccessname
+     * @return boolean
+     */
+    private function procesoDeLaEmpresa($proccessname)
+    {
+        $rsp = $this->Pedidotrabajos->procesos($proccessname);
+        return isset($rsp->proceso) && !empty($rsp->proceso->nombre);
+    }
 
     //carga la vista de pedido trabajo
     //
@@ -256,7 +276,15 @@ public function cargar_formulario_asociado(){
 
             log_message('ERROR', '#TRAZA | #BPM |Pedido Trabajo | guardarPedidoTrabajo  >> ERROR al guardar pedido de trabajo Status false');
 
-            $this->eliminarPedidoTrabajo($petr_id);
+            // La pantalla espera JSON: sin esto el usuario no recibe ningún aviso (p.ej. código repetido)
+            echo json_encode(array('status' => false, 'msj' => 'No se guardó el pedido de trabajo', 'data' => null));
+
+            // Si el alta falló no hay pedido que borrar; y si lo hay, su respuesta no se mezcla con la de arriba
+            if (!empty($petr_id)) {
+                ob_start();
+                $this->eliminarPedidoTrabajo($petr_id);
+                ob_end_clean();
+            }
 
             return $rsp;
 
@@ -458,6 +486,124 @@ public function cargar_formulario_asociado(){
         }
     }
 
+    /**
+     * Metas del pedido y de sus hitos sobre los KPI de la empresa (TAR-METAS).
+     * Las carga quien planifica el pedido (decisión PM 2026-11-12). La empresa sale de la sesión;
+     * que el pedido y el hito sean de la empresa lo valida kpi.objetivo_guardar().
+     * GET Pedidotrabajo/metas/{petr_id} -> vista con la lista y el formulario
+     */
+    public function metas($petrId = null)
+    {
+        if (!ctype_digit((string) $petrId)) {
+            echo '';
+            return;
+        }
+        $this->load->model('Objetivos_model');
+        $data['petr_id'] = $petrId;
+        $data['metas'] = $this->Objetivos_model->dePedido($petrId, array($this, '_valorKpiMan'));
+        $data['kpis'] = array_values($this->Objetivos_model->kpisDisponibles());
+        $hitos = $this->Pedidotrabajos->obtenerHitosXPedido($petrId);
+        $data['hitos'] = ($hitos['status'] && is_array($hitos['data'])) ? $hitos['data'] : array();
+        $this->load->view('pedidos_trabajo/metas_pedido', $data);
+    }
+
+    /**
+     * POST Pedidotrabajo/guardarMeta/{petr_id} — kpi, operador, meta, hasta[, hito_id, responsable]
+     * Responde JSON {ok, objetivo_id | error}
+     */
+    public function guardarMeta($petrId = null)
+    {
+        $this->load->model('Objetivos_model');
+        $kpis = $this->Objetivos_model->kpisDisponibles();
+        $kpi = (string) $this->input->post('kpi');
+        $operador = (string) $this->input->post('operador');
+        $meta = str_replace(',', '.', trim((string) $this->input->post('meta')));
+        $hasta = (string) $this->input->post('hasta');
+        $hito = (string) $this->input->post('hito_id');
+        $responsable = trim((string) $this->input->post('responsable'));
+
+        $error = '';
+        if (strtoupper($this->input->method()) !== 'POST' || !ctype_digit((string) $petrId)) {
+            $error = 'Pedido inválido.';
+        } elseif (!isset($kpis[$kpi])) {
+            $error = 'Elegí un indicador de la lista.';
+        } elseif ($operador !== '>=' && $operador !== '<=') {
+            $error = 'Elegí si el indicador tiene que subir o bajar hasta la meta.';
+        } elseif (!is_numeric($meta)) {
+            $error = 'La meta tiene que ser un número.';
+        } elseif (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $hasta) || $hasta < date('Y-m-d')) {
+            $error = 'La fecha límite tiene que ser hoy o más adelante.';
+        } elseif ($hito !== '' && !ctype_digit($hito)) {
+            $error = 'Hito inválido.';
+        } elseif (strlen($responsable) > 255) {
+            $error = 'El responsable es demasiado largo.';
+        }
+        if ($error !== '') {
+            echo json_encode(array('ok' => false, 'error' => $error));
+            return;
+        }
+
+        // Línea base: el valor de hoy. Los KPIs de tools la toma la base del motor de KPIs;
+        // los de Mantenimiento se leen de AssetPlanner y se mandan.
+        $base = null;
+        if ($kpis[$kpi]['fuente'] === 'man') {
+            $base = $this->_valorKpiMan($kpi);
+        }
+        log_message('DEBUG', "#TRAZA | #BPM | Pedidotrabajo | guardarMeta() >> petr_id $petrId hito '$hito' $kpi $operador $meta hasta $hasta base " . var_export($base, true));
+        $r = $this->Objetivos_model->guardar(array(
+            'kpi'           => $kpi,
+            'fuente'        => $kpis[$kpi]['fuente'],
+            'operador'      => $operador,
+            'meta'          => $meta,
+            'hasta'         => $hasta,
+            'responsable'   => $responsable,
+            'propuesto_por' => 'usuario',
+            'petr_id'       => $petrId,
+            'hito_id'       => $hito,
+            'linea_base'    => $base,
+        ));
+        echo json_encode($r);
+    }
+
+    /**
+     * POST Pedidotrabajo/cancelarMeta/{petr_id}/{objetivo_id} — solo metas de ese pedido
+     * (las metas generales de la empresa las maneja el administrador desde el Tablero).
+     */
+    public function cancelarMeta($petrId = null, $objetivoId = null)
+    {
+        if (strtoupper($this->input->method()) !== 'POST' || !ctype_digit((string) $petrId) || !ctype_digit((string) $objetivoId)) {
+            echo json_encode(array('ok' => false, 'error' => 'Pedido inválido.'));
+            return;
+        }
+        $this->load->model('Objetivos_model');
+        $esDelPedido = false;
+        foreach ($this->Objetivos_model->dePedido($petrId) as $m) {
+            if ($m['objetivo_id'] === (string) $objetivoId) {
+                $esDelPedido = true;
+                break;
+            }
+        }
+        if (!$esDelPedido) {
+            echo json_encode(array('ok' => false, 'error' => 'La meta no es de este pedido.'));
+            return;
+        }
+        $n = $this->Objetivos_model->cancelar($objetivoId);
+        echo json_encode(array('ok' => $n > 0, 'error' => $n > 0 ? '' : 'No se pudo cancelar la meta.'));
+    }
+
+    /** Valor actual de un KPI de Mantenimiento (AssetPlanner) o null si la empresa no tiene datos. */
+    public function _valorKpiMan($kpi)
+    {
+        $this->load->model('Objetivos_model');
+        $kpis = $this->Objetivos_model->kpisDisponibles();
+        if (!isset($kpis[$kpi]) || $kpis[$kpi]['fuente'] !== 'man') {
+            return null;
+        }
+        $this->load->model('Dashs');
+        $r = $this->Dashs->obtenerKpiMan($kpis[$kpi]['kpi_nombre']);
+        return (isset($r['valor']) && $r['valor'] !== null && $r['valor'] !== '') ? (float) $r['valor'] : null;
+    }
+
     public function hito($hitoId = false)
     {  
         if($hitoId){
@@ -477,6 +623,12 @@ public function cargar_formulario_asociado(){
         log_message('DEBUG','#TRAZA | TRAZ-COMP-BPM | Pedidotrabajo | finalizarTrabajo()');
         $post  = $this->input->post();
         $proceso = $this->Pedidotrabajos->procesos($post['proc_id'])->proceso;
+        // Un pedido del proceso estándar no abre caso propio en Bonita: solo cambia de estado
+        if (empty($post['case_id']) || $proceso->lanzar_bpm == "false" || $proceso->lanzar_bpm === false) {
+            $rsp = $this->Pedidotrabajos->cambiarEstado($post['petr_id'], $post['estado']);
+            echo json_encode($rsp);
+            return;
+        }
         $taskObtenido = $this->bpm->ObtenerTaskidXNombre($proceso->nombre_bpm,$post['case_id'], TAREA_IT);
         if(!empty($taskObtenido)){
             $aux = $this->bpm->setUsuario($taskObtenido,userId());
@@ -582,19 +734,21 @@ public function cargar_formulario_asociado(){
             $r = $this->Pedidotrabajos->pedidosTrabajoPaginados($start,$length,$search,$myData);
         }
 
-		$datos =$r['datos'];
-		$totalDatos = $r['numDataTotal'];
-		$datosPagina = count($datos);
+		// Sin pedidos el model no trae 'datos' ni 'numDataTotal': se responde una grilla vacía válida
+		$datos = (isset($r['datos']) && is_array($r['datos'])) ? array_values($r['datos']) : array();
+		$totalDatos = isset($r['numDataTotal']) ? intval($r['numDataTotal']) : 0;
+		// Sin filas en la primera página no hay pedidos (el servicio vacío no es una lista y contaba 1)
+		if (empty($datos) && intval($start) == 0) $totalDatos = 0;
 
 		$json_data = array(
 			"draw" 				=> intval($this->input->post('draw')),
-			"recordsTotal"  	=> intval($datosPagina),
+			"recordsTotal"  	=> $totalDatos, // total de pedidos, no el tamaño de la página
 			"recordsFiltered"	=> intval($totalDatos),
 			"data" 				=> $datos,
-            "filtro" => $r['filtro'],
-            "estadoFinal" => $r['estadoFinal'],
+            "filtro" => isset($r['filtro']) ? $r['filtro'] : '',
+            "estadoFinal" => isset($r['estadoFinal']) ? $r['estadoFinal'] : '',
             'search' => $search,
-            "mydata" => $r['mydata']
+            "mydata" => isset($r['mydata']) ? $r['mydata'] : null
             
 		);
 		echo json_encode($json_data);

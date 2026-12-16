@@ -157,6 +157,14 @@ $proccessname = $this->session->userdata('proccessname');
 				$proccessname = PRO_STD;
 				$form_id = $this->Pedidotrabajos->procesos($proccessname)->proceso->form_id;
 			}
+
+			// Sin formulario en el proceso, la empresa puede asociar uno por Lista de Valores
+			// (configuraciones / formulario_pedido_trabajo). Si tampoco hay, el pedido se guarda sin formulario.
+			if(empty($form_id)){
+				$ci =& get_instance();
+				$ci->load->model('core/Valores');
+				$form_id = $ci->Valores->getTablaValor('configuraciones', 'formulario_pedido_trabajo');
+			}
 		
 			echo (!empty($form_id)) ? '<div class="frm-new" data-form="'.$form_id.'"></div>' : '<div class="frm-new" data-form="0"></div>';
 			
@@ -245,20 +253,11 @@ $proccessname = $this->session->userdata('proccessname');
 					contentType: false,
 					processData: false,
 					success: function(rsp) {
-					var result = rsp.status.toString(); 
-
-					var pedido = rsp.data
-						var num_pedido = JSON.parse(pedido);
-				
-					
-					console.log('status esta en saliendo por success:' + result);
-
-					console.log('se genero pedido numero:' + num_pedido);
-
-					var petr_id = num_pedido.respuesta['petr_id'];
-
+					// Si el alta falla el servidor no trae respuesta del servicio: no se parsea a ciegas
+					var petr_id = '';
+					try { petr_id = JSON.parse(rsp.data).respuesta.petr_id; } catch (e) { rsp.status = false; }
 					$('#petr_id').val(petr_id);
-				
+
 							if (rsp.status) {
 							
 							
@@ -308,6 +307,11 @@ $proccessname = $this->session->userdata('proccessname');
 									}
 									})
 											} 
+								if(proccesname != 'SEIN-SERVICIOS-INDUSTRIALES' && proccesname != 'YUDI-NEUMATICOS'){
+									Swal.fire('Hecho!', 'Pedido de trabajo Número: ' + petr_id + ' generado con éxito', 'success');
+									resetFormAndSelect2();
+									if (typeof ActualizaTabla === 'function') ActualizaTabla();
+								}
 								if(proccesname == 'YUDI-NEUMATICOS'){
 										
 
@@ -352,7 +356,7 @@ $proccessname = $this->session->userdata('proccessname');
 							} else {
 									Swal.fire(
 											'Oops...',
-											'No se Guardo Pedido de Trabajo',
+											'No se Guardo Pedido de Trabajo. Revise que el código no esté repetido en la empresa.',
 											'error'
 									)
 									console.log("Error al guardar Formulario de Pedido de trabajo");
